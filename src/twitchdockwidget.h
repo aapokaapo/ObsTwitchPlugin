@@ -167,6 +167,14 @@ private:
 
     QTabWidget *tabs_ = nullptr;
 
+    QPushButton *chatAuthButton_ = nullptr;
+    bool refreshRejected_ = false;
+    bool reconnectAfterAuth_ = false;
+    void handleRejectedChatToken();
+    QLabel *chatStatus_ = nullptr;
+    QTimer *joinTimeout_ = nullptr;
+    QString joiningChannel_;
+    void setChatStatus(const QString &text, const QString &color);
     QTextEdit *chatText_ = nullptr;
     QLineEdit *channelEdit_ = nullptr;
     QLineEdit *messageEdit_ = nullptr;
@@ -225,5 +233,6 @@ private:
     bool followerPollRequestInFlight_ = false;
     bool oauthRefreshInFlight_ = false;
     QDateTime oauthRefreshRetryAfter_;
+    QDateTime lastAuthRecovery_;
     QList<std::function<void(bool)>> oauthRefreshWaiters_;
 };

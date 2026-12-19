@@ -2,6 +2,10 @@
 
 OBS Studio plugin that adds a Twitch integration dock.
 
+Chat stays visible above the **Stream Info**, **Friend Streaming**, **Commands**, and **Scoreboard** tabs. Drag the divider to adjust the height of each panel.
+
+When chat needs new permissions or Twitch rejects token renewal, click **Authorization required** under the connection status and select **Authorize in Browser**.
+
 ## Twitch OAuth setup
 
 Before the plugin can update channel info or connect to Twitch chat, create a Twitch application and authorize it:
@@ -17,14 +21,14 @@ If you authorized with an older plugin version, click **Authorize in Browser** o
 
 ## Chat moderation
 
-In the Chat tab, use these commands in the message box (moderation is performed through Twitch Helix APIs, not IRC):
+In the chat panel, use these commands in the message box (moderation is performed through Twitch Helix APIs, not IRC):
 
 - `/ban username [reason]`, `/unban username`, `/timeout username [seconds] [reason]` (default timeout: 600 seconds)
 - `/clear`, `/delete message-id`
 - `/slow [seconds]`, `/slowoff`, `/followers [minutes]`, `/followersoff`
 - `/subscribers`, `/subscribersoff`, `/emoteonly`, `/emoteonlyoff`, `/uniquechat`, `/uniquechatoff`
 
-Reauthorize Twitch once to grant `moderator:manage:banned_users`, `moderator:manage:chat_messages`, and `moderator:manage:chat_settings`. Your Twitch account must be a broadcaster/moderator in the channel. Twitch returns errors in the Chat tab when an action is not permitted.
+Reauthorize Twitch once to grant `moderator:manage:banned_users`, `moderator:manage:chat_messages`, and `moderator:manage:chat_settings`. Your Twitch account must be a broadcaster/moderator in the channel. Twitch returns errors in the chat panel when an action is not permitted.
 
 ## Custom commands and variables
 
@@ -49,9 +53,9 @@ Counters persist between OBS restarts. **Running a chat command never changes a 
 
 ### Counter management
 
-The Commands tab includes a **Counters** table. Choose **Add Counter** to create a unique variable name such as `wins`, `losses`, or `deaths`. Names must begin with a letter and contain only lowercase letters, digits, and underscores. The reserved built-in names (`username`, `time_now`, `date_now`, `channel`, `args`) cannot be used.
+In the Commands tab, select **Counters** from the dropdown and choose **Add** to create a unique variable name such as `wins`, `losses`, or `deaths`. Names must begin with a letter and contain only lowercase letters, digits, and underscores. The reserved built-in names (`username`, `time_now`, `date_now`, `channel`, `args`) cannot be used.
 
-Each counter row has **−**, **+**, **Edit**, **Reset**, **Copy**, and **Delete** buttons. Edit accepts non-negative whole numbers; Reset and Delete ask for confirmation. Copy places the `{{ name }}` variable on your clipboard. Counter values and deletions persist across OBS restarts. Deleted counters remain inactive until added again, including the old numbered counters. The variable name `random_number` is reserved.
+Each counter row has **−** and **+** buttons. Open **More** for **Edit**, **Reset**, **Copy**, and **Delete**. Edit accepts non-negative whole numbers; Reset and Delete ask for confirmation. Copy places the `{{ name }}` variable on your clipboard. Counter values and deletions persist across OBS restarts. Deleted counters remain inactive until added again, including the old numbered counters. The variable name `random_number` is reserved.
 
 ### Scoreboard tab
 

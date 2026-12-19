@@ -3,6 +3,9 @@
 #include <QDesktopServices>
 #include <QApplication>
 #include <QClipboard>
+#include <QComboBox>
+#include <QMenu>
+#include <QToolButton>
 #include <QDir>
 #include <QFile>
 #include <QGridLayout>
@@ -30,6 +33,8 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QScrollArea>
+#include <QSplitter>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QTextBlock>
@@ -289,7 +294,18 @@ TwitchDockWidget::TwitchDockWidget(QWidget *parent)
 
     connect(oauthServer_, &QTcpServer::newConnection, this, &TwitchDockWidget::onOAuthServerConnection);
     connect(chatSocket_, &QTcpSocket::readyRead, this, &TwitchDockWidget::onChatSocketReadyRead);
-    connect(chatSocket_, &QTcpSocket::disconnected, this, [this]() { stopFollowerActivityPolling(); });
+    joinTimeout_ = new QTimer(this);
+    joinTimeout_->setSingleShot(true);
+    connect(joinTimeout_, &QTimer::timeout, this, [this]() {
+        chatSocket_->abort();
+        appendChatSystemMessage(tr("Twitch did not confirm the channel join. Please reconnect."));
+    });
+    connect(chatSocket_, &QTcpSocket::disconnected, this, [this]() {
+        joinTimeout_->stop();
+        joiningChannel_.clear();
+        setChatStatus(tr("Disconnected"), "#ff8080");
+        stopFollowerActivityPolling();
+    });
     categorySuggestTimer_ = new QTimer(this);
     categorySuggestTimer_->setSingleShot(true);
     categorySuggestTimer_->setInterval(250);
@@ -328,12 +344,14 @@ TwitchDockWidget::~TwitchDockWidget()
 void TwitchDockWidget::buildUi()
 {
     auto *layout = new QVBoxLayout(this);
-    tabs_ = new QTabWidget(this);
+    auto *splitter = new QSplitter(Qt::Vertical, this);
+    splitter->setChildrenCollapsible(false);
+    layout->addWidget(splitter);
 
-    // Chat tab: channel controls, a stylized timeline, and outbound chat sending.
-    auto *chatTab = new QWidget(this);
-    auto *chatLayout = new QVBoxLayout(chatTab);
-    chatText_ = new QTextEdit(chatTab);
+    // Chat panel: channel controls, a stylized timeline, and outbound chat sending.
+    auto *chatPanel = new QWidget(this);
+    auto *chatLayout = new QVBoxLayout(chatPanel);
+    chatText_ = new QTextEdit(chatPanel);
     chatText_->setReadOnly(true);
     chatText_->document()->setMaximumBlockCount(2000);
     chatText_->setStyleSheet("QTextEdit { background-color: #0e0e10; color: #efeff1; border: 1px solid #2f3545; font-family: Inter, Segoe UI, sans-serif; font-size: 13px; }");
@@ -341,19 +359,19 @@ void TwitchDockWidget::buildUi()
         "<p style='margin:0; color:#adadb8;'>Twitch chat panel ready. Provide OAuth token, then join channel via IRC.</p>"));
 
     auto *chatRow = new QHBoxLayout();
-    channelEdit_ = new QLineEdit(chatTab);
+    channelEdit_ = new QLineEdit(chatPanel);
     channelEdit_->setPlaceholderText(tr("Channel login (e.g. yourname)"));
     connect(channelEdit_, &QLineEdit::editingFinished, this, [this]() {
         persistChatChannel(sanitizeChannelLogin(channelEdit_->text()));
     });
-    auto *chatConnectButton = new QPushButton(tr("Connect Chat"), chatTab);
+    auto *chatConnectButton = new QPushButton(tr("Connect Chat"), chatPanel);
     chatRow->addWidget(channelEdit_);
     chatRow->addWidget(chatConnectButton);
 
     auto *messageRow = new QHBoxLayout();
-    messageEdit_ = new QLineEdit(chatTab);
+    messageEdit_ = new QLineEdit(chatPanel);
     messageEdit_->setPlaceholderText(tr("Type a chat message"));
-    auto *sendMessageButton = new QPushButton(tr("Send"), chatTab);
+    auto *sendMessageButton = new QPushButton(tr("Send"), chatPanel);
     messageRow->addWidget(messageEdit_);
     messageRow->addWidget(sendMessageButton);
 
@@ -361,16 +379,37 @@ void TwitchDockWidget::buildUi()
     connect(sendMessageButton, &QPushButton::clicked, this, &TwitchDockWidget::sendManualMessage);
     connect(messageEdit_, &QLineEdit::returnPressed, this, &TwitchDockWidget::sendManualMessage);
 
+    chatStatus_ = new QLabel(chatPanel);
+    chatStatus_->setTextFormat(Qt::PlainText);
+    chatStatus_->setWordWrap(true);
+    setChatStatus(tr("Disconnected"), "#ff8080");
+    chatLayout->addWidget(chatStatus_);
+    chatAuthButton_ = new QPushButton(tr("Authorization required"), chatPanel);
+    chatAuthButton_->setToolTip(tr("Open Authorization Settings and select Authorize in Browser."));
+    chatAuthButton_->setStyleSheet(QStringLiteral("QPushButton { background: #ffcc66; color: #18181b; font-weight: bold; }"));
+    chatAuthButton_->hide();
+    chatLayout->addWidget(chatAuthButton_);
     chatLayout->addLayout(chatRow);
     auto *moderationHelp = new QLabel(
         tr("Moderation: /ban user [reason] · /timeout user [seconds] [reason] · /unban user · /clear · "
            "/delete message-id · /slow [seconds] · /slowoff · /followers [minutes] · /followersoff · "
-           "/subscribers[off] · /emoteonly[off] · /uniquechat[off]"), chatTab);
+           "/subscribers[off] · /emoteonly[off] · /uniquechat[off]"), chatPanel);
     moderationHelp->setWordWrap(true);
     chatLayout->addWidget(moderationHelp);
     chatLayout->addWidget(chatText_);
     chatLayout->addLayout(messageRow);
-    tabs_->addTab(chatTab, tr("Chat"));
+    splitter->addWidget(chatPanel);
+
+    tabs_ = new QTabWidget;
+    splitter->addWidget(tabs_);
+    // Each page scrolls independently so wider forms don't stretch the other tabs.
+    const auto addPage = [this](QWidget *page, const QString &title) {
+        auto *area = new QScrollArea;
+        area->setWidgetResizable(true);
+        area->setFrameShape(QFrame::NoFrame);
+        area->setWidget(page);
+        tabs_->addTab(area, title);
+    };
 
     // Stream tab: title/category updates plus OAuth acquisition fields.
     auto *streamTab = new QWidget(this);
@@ -418,6 +457,7 @@ void TwitchDockWidget::buildUi()
     auto *oauthButton = new QPushButton(tr("Authorize in Browser"), streamTab);
     auto *updateButton = new QPushButton(tr("Update Channel Info"), streamTab);
     toggleAuthFieldsButton_ = new QPushButton(tr("Authorization Settings"), streamTab);
+    connect(chatAuthButton_, &QPushButton::clicked, toggleAuthFieldsButton_, &QPushButton::click);
     authFieldsContainer_ = new QWidget(this, Qt::Dialog);
     authFieldsContainer_->setWindowTitle(tr("Twitch Authorization"));
     authFieldsContainer_->setAttribute(Qt::WA_DeleteOnClose, false);
@@ -455,7 +495,7 @@ void TwitchDockWidget::buildUi()
         }
     });
 
-    tabs_->addTab(streamTab, tr("Stream Info"));
+    addPage(streamTab, tr("Stream Info"));
 
     // Friend streaming tab: quick open list for squad/friend channels.
     auto *friendTab = new QWidget(this);
@@ -480,13 +520,18 @@ void TwitchDockWidget::buildUi()
     friendLayout->addWidget(friendLinks_);
     friendLayout->addLayout(friendButtonRow);
 
-    tabs_->addTab(friendTab, tr("Friend Streaming"));
+    addPage(friendTab, tr("Friend Streaming"));
 
     auto *commandsTab = new QWidget(this);
     auto *commandsLayout = new QVBoxLayout(commandsTab);
     auto *commandButtonRow = new QHBoxLayout();
+    auto *view = new QComboBox(commandsTab);
+    view->addItems({tr("Commands"), tr("Counters")});
+    commandButtonRow->addWidget(view);
+    auto *help = new QPushButton(tr("Help"), commandsTab);
+    commandButtonRow->addWidget(help);
     commandButtonRow->addStretch();
-    auto *addCommandButton = new QPushButton(tr("Add Command"), commandsTab);
+    auto *addCommandButton = new QPushButton(tr("Add"), commandsTab);
     commandButtonRow->addWidget(addCommandButton);
 
     commandsTable_ = new QTableWidget(commandsTab);
@@ -503,25 +548,21 @@ void TwitchDockWidget::buildUi()
 
     connect(addCommandButton, &QPushButton::clicked, this, &TwitchDockWidget::addCommand);
 
-    auto *variableHelp = new QLabel(
+    const QString variableHelp =
         tr("Triggers can appear anywhere in a message and do not need a ! prefix. "
            "A configured prefix is required; * matches zero or more non-space characters (win* matches windows). "
            "Variables: {{ username }}, {{ time_now }}, "
            "{{ date_now }}, {{ channel }}, {{ args }}, {{ random_number }} (1–100), "
-           "and named counters such as {{ wins }}. Counter values are changed only using the controls below."), commandsTab);
-    variableHelp->setWordWrap(true);
-    commandsLayout->addWidget(variableHelp);
+           "and named counters such as {{ wins }}. Counter values are changed only using the counter controls.");
+    connect(help, &QPushButton::clicked, this, [this, variableHelp]() {
+        QMessageBox::information(this, tr("Commands and counters"), variableHelp);
+    });
 
     commandsLayout->addLayout(commandButtonRow);
     commandsLayout->addWidget(commandsTable_);
-    auto *counterHeader = new QHBoxLayout();
-    auto *counterLabel = new QLabel(tr("Counters"), commandsTab);
-    auto *addCounterButton = new QPushButton(tr("Add Counter"), commandsTab);
-    counterHeader->addWidget(counterLabel);
-    counterHeader->addStretch();
-    counterHeader->addWidget(addCounterButton);
+    auto *addCounterButton = new QPushButton(tr("Add"), commandsTab);
+    commandButtonRow->addWidget(addCounterButton);
     connect(addCounterButton, &QPushButton::clicked, this, &TwitchDockWidget::addCounter);
-    commandsLayout->addLayout(counterHeader);
 
     countersTable_ = new QTableWidget(commandsTab);
     countersTable_->setColumnCount(4);
@@ -532,9 +573,22 @@ void TwitchDockWidget::buildUi()
     countersTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     countersTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     countersTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    countersTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+    countersTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
     commandsLayout->addWidget(countersTable_);
-    tabs_->addTab(commandsTab, tr("Commands"));
+    for (auto *table : {commandsTable_, countersTable_}) {
+        table->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+        table->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    }
+    commandsTable_->horizontalHeader()->setMinimumSectionSize(72);
+    const auto selectView = [this, addCommandButton, addCounterButton](int index) {
+        commandsTable_->setVisible(index == 0);
+        addCommandButton->setVisible(index == 0);
+        countersTable_->setVisible(index == 1);
+        addCounterButton->setVisible(index == 1);
+    };
+    connect(view, &QComboBox::currentIndexChanged, this, selectView);
+    selectView(0);
+    addPage(commandsTab, tr("Commands"));
 
     auto *scoreboardTab = new QWidget(this);
     auto *scoreboardLayout = new QVBoxLayout(scoreboardTab);
@@ -580,8 +634,8 @@ void TwitchDockWidget::buildUi()
     });
     scoreboardLayout->addWidget(resetScoresButton);
     scoreboardLayout->addStretch();
-    tabs_->addTab(scoreboardTab, tr("Scoreboard"));
-    layout->addWidget(tabs_);
+    addPage(scoreboardTab, tr("Scoreboard"));
+    splitter->setSizes({400, 300});
 }
 
 void TwitchDockWidget::refreshObsServiceData()
@@ -630,6 +684,9 @@ void TwitchDockWidget::refreshObsServiceData()
     if (!tokenEdit_->text().trimmed().isEmpty() && !clientIdEdit_->text().trimmed().isEmpty()) {
         fetchCurrentChannelInfo();
     }
+
+    if (tokenEdit_->text().trimmed().isEmpty() && !hasRefreshToken)
+        chatAuthButton_->show();
 
     if (!chatAutoConnectAttempted_) {
         const QString channel = sanitizeChannelLogin(channelEdit_->text());
@@ -856,6 +913,7 @@ void TwitchDockWidget::exchangeOAuthCodeForToken(const QString &authorizationCod
             return;
         }
 
+        lastAuthRecovery_ = {};
         storeOAuthCredentials(payload);
         appendChatSystemMessage(tr("OAuth token exchange succeeded and token was cached."));
         if (authFieldsContainer_) {
@@ -905,7 +963,11 @@ void TwitchDockWidget::storeOAuthCredentials(const QJsonObject &payload)
     settings.sync();
     QFile::setPermissions(settingsPath, QFile::ReadOwner | QFile::WriteOwner);
 
-    const bool wasChatConnected = chatSocket_->state() != QAbstractSocket::UnconnectedState;
+    const bool wasChatConnected = chatSocket_->state() != QAbstractSocket::UnconnectedState || reconnectAfterAuth_;
+    reconnectAfterAuth_ = false;
+    refreshRejected_ = false;
+    oauthRefreshRetryAfter_ = {};
+    chatAuthButton_->hide();
     broadcasterId_.clear();
     twitchLogin_.clear();
     validatedToken_.clear();
@@ -935,7 +997,8 @@ void TwitchDockWidget::refreshOAuthToken(std::function<void(bool)> continuation)
     settings.endGroup();
     const QString clientId = clientIdEdit_->text().trimmed();
     const QString clientSecret = clientSecretEdit_->text().trimmed();
-    if (refreshToken.isEmpty() || clientId.isEmpty() || clientSecret.isEmpty()) {
+    if (refreshRejected_ || refreshToken.isEmpty() || clientId.isEmpty() || clientSecret.isEmpty()) {
+        chatAuthButton_->show();
         const auto waiters = std::exchange(oauthRefreshWaiters_, {});
         for (const auto &callback : waiters) callback(false);
         return;
@@ -950,16 +1013,22 @@ void TwitchDockWidget::refreshOAuthToken(std::function<void(bool)> continuation)
     QNetworkRequest request(QUrl(QStringLiteral("https://id.twitch.tv/oauth2/token")));
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/x-www-form-urlencoded"));
     QNetworkReply *reply = networkManager_->post(request, body.query(QUrl::FullyEncoded).toUtf8());
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, originalToken = tokenEdit_->text()]() {
         const QByteArray bytes = reply->readAll();
         const bool networkOk = reply->error() == QNetworkReply::NoError;
         reply->deleteLater();
         const QJsonObject payload = QJsonDocument::fromJson(bytes).object();
-        const bool success = networkOk && !payload.value(QStringLiteral("access_token")).toString().isEmpty();
+        const bool superseded = originalToken != tokenEdit_->text();
+        const bool success = !superseded && networkOk && !payload.value(QStringLiteral("access_token")).toString().isEmpty();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (success) {
             storeOAuthCredentials(payload);
             appendChatSystemMessage(tr("Twitch OAuth token refreshed automatically."));
-        } else {
+        } else if (!superseded && (status == 400 || status == 401 || status == 403)) {
+            refreshRejected_ = true;
+            chatAuthButton_->show();
+            appendChatSystemMessage(tr("Twitch rejected token renewal. Open Authorization Settings and authorize again."));
+        } else if (!superseded) {
             oauthRefreshRetryAfter_ = QDateTime::currentDateTimeUtc().addSecs(120);
             appendChatSystemMessage(tr("Twitch token refresh failed. Check your connection or authorize again."));
         }
@@ -978,9 +1047,11 @@ void TwitchDockWidget::checkOAuthExpiry()
     const QString refreshToken = settings.value(kRefreshTokenSettingsKey).toString().trimmed();
     const QDateTime expiry = QDateTime::fromString(settings.value(kTokenExpirySettingsKey).toString(), Qt::ISODate);
     settings.endGroup();
-    if (!refreshToken.isEmpty() &&
+    if (refreshToken.isEmpty() && expiry.isValid() && expiry <= QDateTime::currentDateTimeUtc())
+        chatAuthButton_->show();
+    if (!refreshRejected_ && !refreshToken.isEmpty() &&
         (!oauthRefreshRetryAfter_.isValid() || QDateTime::currentDateTimeUtc() >= oauthRefreshRetryAfter_) &&
-        (!expiry.isValid() || QDateTime::currentDateTimeUtc().secsTo(expiry) <= 120)) {
+        ((lastAuthRecovery_.isValid() && oauthRefreshRetryAfter_.isValid()) || !expiry.isValid() || QDateTime::currentDateTimeUtc().secsTo(expiry) <= 120)) {
         refreshOAuthToken();
     }
 }
@@ -1156,6 +1227,7 @@ void TwitchDockWidget::populateCommandRow(int row, const QString &trigger, const
         commandsTable_->setItem(row, 1, responseItem);
     }
     responseItem->setText(response);
+    responseItem->setToolTip(response);
 
     QWidget *actionsWidget = commandsTable_->cellWidget(row, 2);
     QPushButton *editButton = nullptr;
@@ -1188,7 +1260,6 @@ void TwitchDockWidget::populateCommandRow(int row, const QString &trigger, const
     if (deleteButton) {
         deleteButton->setProperty("commandTrigger", trigger);
     }
-    commandsTable_->resizeRowsToContents();
 }
 
 void TwitchDockWidget::editCommandFromButton()
@@ -1381,7 +1452,11 @@ void TwitchDockWidget::resolveIdentity(const QString &token, std::function<void(
         const QString errorString = reply->errorString();
         reply->deleteLater();
 
+        if (token != tokenEdit_->text().trimmed())
+            return;
         if (error != QNetworkReply::NoError) {
+            if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 401)
+                handleRejectedChatToken();
             appendChatSystemMessage(tr("Unable to resolve broadcaster identity: %1").arg(errorString));
             continuation(false, {});
             return;
@@ -1412,6 +1487,8 @@ void TwitchDockWidget::resolveIdentity(const QString &token, std::function<void(
         twitchLogin_ = twitchLogin;
         validatedToken_ = token;
         validatedScopes_ = scopes;
+        chatAuthButton_->setVisible(refreshRejected_ || !scopes.contains(QStringLiteral("chat:read")) ||
+                                    !scopes.contains(QStringLiteral("chat:edit")));
         continuation(true, scopes);
     });
 }
@@ -1478,22 +1555,54 @@ void TwitchDockWidget::updateChannelInfo()
     });
 }
 
+void TwitchDockWidget::handleRejectedChatToken()
+{
+    validatedToken_.clear();
+    validatedScopes_.clear();
+    if (chatAutoConnectAttempted_)
+        reconnectAfterAuth_ = true;
+    if (oauthRefreshInFlight_)
+        return;
+    if (lastAuthRecovery_.isValid() && lastAuthRecovery_.secsTo(QDateTime::currentDateTimeUtc()) < 30) {
+        chatAuthButton_->show();
+        return;
+    }
+    lastAuthRecovery_ = QDateTime::currentDateTimeUtc();
+    refreshOAuthToken();
+}
+
+void TwitchDockWidget::setChatStatus(const QString &text, const QString &color)
+{
+    chatStatus_->setText(QStringLiteral("●  ") + text);
+    chatStatus_->setStyleSheet(QStringLiteral("background: #18181b; color: %1; font-weight: bold; padding: 4px;").arg(color));
+}
+
 void TwitchDockWidget::connectChat()
 {
+    chatAutoConnectAttempted_ = true;
     const QString token = tokenEdit_->text().trimmed();
     chatCanSendMessages_ = false;
     stopFollowerActivityPolling();
     if (token.isEmpty()) {
+        reconnectAfterAuth_ = true;
+        chatAuthButton_->show();
         appendChatSystemMessage(tr("Chat connection requires an OAuth token with chat:read scope and chat:edit for command responses."));
         return;
     }
 
+    if (chatSocket_->state() == QAbstractSocket::UnconnectedState)
+        setChatStatus(tr("Connecting…"), "#ffcc66");
     resolveIdentity(token, [this, token](bool ok, const QSet<QString> &scopes) {
+        if ((!ok || !scopes.contains(QStringLiteral("chat:read"))) &&
+            chatSocket_->state() == QAbstractSocket::UnconnectedState)
+            setChatStatus(tr("Disconnected"), "#ff8080");
         if (!ok) {
             return;
         }
 
         if (!scopes.contains(QStringLiteral("chat:read"))) {
+            reconnectAfterAuth_ = true;
+            chatAuthButton_->show();
             appendChatSystemMessage(tr("OAuth token is missing chat:read scope. Click Authorize in Browser to reconnect chat."));
             return;
         }
@@ -1511,8 +1620,11 @@ void TwitchDockWidget::connectChat()
             chatSocket_->abort();
         }
 
+        setChatStatus(tr("Connecting to #%1…").arg(channel), "#ffcc66");
         chatSocket_->connectToHost(QStringLiteral("irc.chat.twitch.tv"), 6667);
         if (!chatSocket_->waitForConnected(5000)) {
+            chatSocket_->abort();
+            setChatStatus(tr("Disconnected"), "#ff8080");
             appendChatSystemMessage(tr("Could not connect to Twitch IRC: %1").arg(chatSocket_->errorString()));
             return;
         }
@@ -1523,7 +1635,8 @@ void TwitchDockWidget::connectChat()
         chatSocket_->write("NICK " + twitchLogin_.toUtf8() + "\r\n");
         chatSocket_->write("JOIN #" + channel.toUtf8() + "\r\n");
 
-        appendChatSystemMessage(tr("Connected to Twitch IRC and joined #%1.").arg(channel));
+        joiningChannel_ = channel;
+        joinTimeout_->start(20000);
 
         const QString clientId = clientIdEdit_->text().trimmed();
         if (scopes.contains(QStringLiteral("moderator:read:followers")) && !clientId.isEmpty()) {
@@ -1584,6 +1697,25 @@ void TwitchDockWidget::onChatSocketReadyRead()
         if (line.startsWith("PING")) {
             chatSocket_->write("PONG :tmi.twitch.tv\r\n");
             continue;
+        }
+        if (line.startsWith(":tmi.twitch.tv NOTICE * :Login authentication failed") ||
+            line.startsWith(":tmi.twitch.tv NOTICE * :Improperly formatted auth")) {
+            chatSocket_->abort();
+            handleRejectedChatToken();
+            return;
+        }
+        if (!joiningChannel_.isEmpty()) {
+            // Match server commands only, never text inside a chat message.
+            static const QRegularExpression joined(
+                QStringLiteral(R"(^(?:@[^ ]+ )?:(?:tmi\.twitch\.tv ROOMSTATE|([^! ]+)![^ ]+ JOIN) #([^ ]+)$)"));
+            const auto match = joined.match(QString::fromUtf8(line));
+            if (match.hasMatch() && match.captured(2).compare(joiningChannel_, Qt::CaseInsensitive) == 0 &&
+                (match.captured(1).isEmpty() || match.captured(1).compare(twitchLogin_, Qt::CaseInsensitive) == 0)) {
+                joinTimeout_->stop();
+                setChatStatus(tr("Connected to #%1").arg(joiningChannel_), "#53e6a1");
+                appendChatSystemMessage(tr("Connected to Twitch IRC and joined #%1.").arg(joiningChannel_));
+                joiningChannel_.clear();
+            }
         }
         appendFormattedChatLine(line);
     }
@@ -1851,20 +1983,27 @@ void TwitchDockWidget::refreshCountersTable()
         auto *layout = new QHBoxLayout(actions);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(3);
-        const auto addAction = [this, actions, layout](const QString &caption, std::function<void()> callback) {
-            auto *button = new QPushButton(caption, actions);
-            connect(button, &QPushButton::clicked, this, [callback = std::move(callback)]() { callback(); });
-            layout->addWidget(button);
+        for (int delta : {-1, 1}) {
+            auto *step = new QToolButton(actions);
+            step->setText(delta < 0 ? QStringLiteral("−") : QStringLiteral("+"));
+            connect(step, &QToolButton::clicked, this, [this, name, delta]() { changeCounterValue(name, delta); });
+            layout->addWidget(step);
+        }
+        auto *more = new QToolButton(actions);
+        more->setText(tr("More"));
+        auto *menu = new QMenu(more);
+        more->setMenu(menu);
+        more->setPopupMode(QToolButton::InstantPopup);
+        layout->addWidget(more);
+        const auto addAction = [this, menu](const QString &caption, std::function<void()> callback) {
+            connect(menu->addAction(caption), &QAction::triggered, this, std::move(callback));
         };
-        addAction(QStringLiteral("−"), [this, name]() { changeCounterValue(name, -1); });
-        addAction(QStringLiteral("+"), [this, name]() { changeCounterValue(name, 1); });
         addAction(tr("Edit"), [this, name]() { editCounterValue(name); });
         addAction(tr("Reset"), [this, name]() { resetCounter(name); });
         addAction(tr("Copy"), [variable]() { QApplication::clipboard()->setText(variable); });
         addAction(tr("Delete"), [this, name]() { deleteCounter(name); });
         countersTable_->setCellWidget(row, 3, actions);
     }
-    countersTable_->resizeRowsToContents();
     refreshScoreboard();
 }
 
