@@ -160,7 +160,8 @@ private:
     QString loadCachedOAuthToken() const;
     void storeOAuthCredentials(const QJsonObject &payload);
     void refreshOAuthToken(std::function<void(bool)> continuation = {});
-    void checkOAuthExpiry();
+    bool checkOAuthExpiry();
+    void loadChannelAndConnectChat();
 
     void resolveIdentity(const QString &token, std::function<void(bool, const QSet<QString> &)> continuation);
     QByteArray buildIrcPass(const QString &oauthToken) const;

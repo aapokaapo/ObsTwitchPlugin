@@ -325,7 +325,6 @@ TwitchDockWidget::TwitchDockWidget(QWidget *parent)
     loadPersistedUiState();
     loadPersistedCommands();
     QTimer::singleShot(0, this, &TwitchDockWidget::refreshObsServiceData);
-    QTimer::singleShot(0, this, &TwitchDockWidget::checkOAuthExpiry);
 }
 
 TwitchDockWidget::~TwitchDockWidget()
@@ -681,20 +680,8 @@ void TwitchDockWidget::refreshObsServiceData()
         credentials.streamKey.isEmpty() ? tr("Stream key not found in current OBS service/profile settings.")
                                         : tr("Stream key found in OBS settings."));
 
-    if (!tokenEdit_->text().trimmed().isEmpty() && !clientIdEdit_->text().trimmed().isEmpty()) {
-        fetchCurrentChannelInfo();
-    }
-
-    if (tokenEdit_->text().trimmed().isEmpty() && !hasRefreshToken)
-        chatAuthButton_->show();
-
-    if (!chatAutoConnectAttempted_) {
-        const QString channel = sanitizeChannelLogin(channelEdit_->text());
-        if (!channel.isEmpty() && !tokenEdit_->text().trimmed().isEmpty()) {
-            chatAutoConnectAttempted_ = true;
-            connectChat();
-        }
-    }
+    if (checkOAuthExpiry())
+        loadChannelAndConnectChat();
 }
 
 void TwitchDockWidget::openTwitchDeveloperConsole()
@@ -919,7 +906,7 @@ void TwitchDockWidget::exchangeOAuthCodeForToken(const QString &authorizationCod
         if (authFieldsContainer_) {
             authFieldsContainer_->hide();
         }
-        fetchCurrentChannelInfo();
+        loadChannelAndConnectChat();
     });
 }
 
@@ -963,8 +950,8 @@ void TwitchDockWidget::storeOAuthCredentials(const QJsonObject &payload)
     settings.sync();
     QFile::setPermissions(settingsPath, QFile::ReadOwner | QFile::WriteOwner);
 
-    const bool wasChatConnected = chatSocket_->state() != QAbstractSocket::UnconnectedState || reconnectAfterAuth_;
-    reconnectAfterAuth_ = false;
+    if (chatSocket_->state() != QAbstractSocket::UnconnectedState)
+        reconnectAfterAuth_ = true;
     refreshRejected_ = false;
     oauthRefreshRetryAfter_ = {};
     chatAuthButton_->hide();
@@ -974,10 +961,8 @@ void TwitchDockWidget::storeOAuthCredentials(const QJsonObject &payload)
     validatedScopes_.clear();
     tokenEdit_->setText(accessToken);
     followerPollToken_ = accessToken;
-    if (wasChatConnected) {
+    if (reconnectAfterAuth_)
         chatSocket_->abort();
-        QTimer::singleShot(0, this, &TwitchDockWidget::connectChat);
-    }
 }
 
 void TwitchDockWidget::refreshOAuthToken(std::function<void(bool)> continuation)
@@ -1024,6 +1009,7 @@ void TwitchDockWidget::refreshOAuthToken(std::function<void(bool)> continuation)
         if (success) {
             storeOAuthCredentials(payload);
             appendChatSystemMessage(tr("Twitch OAuth token refreshed automatically."));
+            loadChannelAndConnectChat();
         } else if (!superseded && (status == 400 || status == 401 || status == 403)) {
             refreshRejected_ = true;
             chatAuthButton_->show();
@@ -1038,8 +1024,12 @@ void TwitchDockWidget::refreshOAuthToken(std::function<void(bool)> continuation)
     });
 }
 
-void TwitchDockWidget::checkOAuthExpiry()
+// A pending renewal resumes channel loading from its success callback.
+bool TwitchDockWidget::checkOAuthExpiry()
 {
+    if (oauthRefreshInFlight_)
+        return false;
+
     const QString settingsPath = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) +
                                  QStringLiteral("/obstwitchplugin.ini");
     QSettings settings(settingsPath, QSettings::IniFormat);
@@ -1047,13 +1037,37 @@ void TwitchDockWidget::checkOAuthExpiry()
     const QString refreshToken = settings.value(kRefreshTokenSettingsKey).toString().trimmed();
     const QDateTime expiry = QDateTime::fromString(settings.value(kTokenExpirySettingsKey).toString(), Qt::ISODate);
     settings.endGroup();
-    if (refreshToken.isEmpty() && expiry.isValid() && expiry <= QDateTime::currentDateTimeUtc())
-        chatAuthButton_->show();
-    if (!refreshRejected_ && !refreshToken.isEmpty() &&
-        (!oauthRefreshRetryAfter_.isValid() || QDateTime::currentDateTimeUtc() >= oauthRefreshRetryAfter_) &&
-        ((lastAuthRecovery_.isValid() && oauthRefreshRetryAfter_.isValid()) || !expiry.isValid() || QDateTime::currentDateTimeUtc().secsTo(expiry) <= 120)) {
-        refreshOAuthToken();
+    const auto now = QDateTime::currentDateTimeUtc();
+    const bool missingToken = tokenEdit_->text().trimmed().isEmpty();
+    if (refreshToken.isEmpty()) {
+        const bool usable = !missingToken && (!expiry.isValid() || expiry > now);
+        if (!usable)
+            chatAuthButton_->show();
+        return usable;
     }
+
+    const bool retryRecovery = lastAuthRecovery_.isValid() && oauthRefreshRetryAfter_.isValid();
+    if (missingToken || retryRecovery || !expiry.isValid() || now.secsTo(expiry) <= 120) {
+        if (!refreshRejected_ && (!oauthRefreshRetryAfter_.isValid() || now >= oauthRefreshRetryAfter_))
+            refreshOAuthToken();
+        return false;
+    }
+    return true;
+}
+
+void TwitchDockWidget::loadChannelAndConnectChat()
+{
+    const QString token = tokenEdit_->text().trimmed();
+    resolveIdentity(token, [this](bool ok, const QSet<QString> &) {
+        if (!ok)
+            return;
+
+        fetchCurrentChannelInfo();
+        if (reconnectAfterAuth_ || (!chatAutoConnectAttempted_ && !sanitizeChannelLogin(channelEdit_->text()).isEmpty())) {
+            reconnectAfterAuth_ = false;
+            connectChat();
+        }
+    });
 }
 
 QString TwitchDockWidget::loadCachedOAuthToken() const
